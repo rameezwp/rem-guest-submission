@@ -3,7 +3,7 @@
  * Plugin Name: REM - Guest Submission
  * Plugin URI: https://wp-rem.com/addons/rem-guest-submission/
  * Description: Enables visitors/non-logged-in users to submit listings.
- * Version: 1.2
+ * Version: 1.3
  * Author: WebCodingPlace
  * Author URI: https://webcodingplace.com/
  * License: GPLv2 or later
@@ -12,6 +12,7 @@
  * Domain Path: /languages
  */
 
+if ( ! defined( 'ABSPATH' ) ) { exit; }
 
 define('REM_GU_PATH', untrailingslashit(plugin_dir_path( __FILE__ )) );
 define('REM_GU_URL', untrailingslashit(plugin_dir_url( __FILE__ )) );
@@ -20,11 +21,19 @@ define('REM_GU_URL', untrailingslashit(plugin_dir_url( __FILE__ )) );
 *   Guest User Addon
 */
 class RemGuestUserAddon {
+
+    const NONCE_ACTION = 'rem_guest_submission';
+    const HONEYPOT     = 'rem_gu_website';
+
+    // True only while the guest form is being printed, because the agent form uses the same hooks.
+    private $rendering = false;
     
     function __construct(){
         add_shortcode( 'rem_create_property_guest', array($this, 'create_property') );
         add_action( 'wp_ajax_nopriv_rem_guest_create_pro_ajax', array($this, 'save_property_frontend' ) );
         add_action( 'wp_ajax_rem_guest_create_pro_ajax', array($this, 'save_property_frontend' ) );
+        add_action( 'rem_create_property_before_submit', array($this, 'render_form_extras' ), 5 );
+        add_filter( 'rem_admin_settings_fields', array($this, 'add_captcha_setting' ) );
     }
     function create_property($attrs){
 
@@ -59,7 +68,7 @@ class RemGuestUserAddon {
             $def_long = rem_get_option('default_map_long', '151.274856');
             $zoom_level = rem_get_option('maps_zoom_level', '18');
             $map_type = rem_get_option( 'maps_type', 'roadmap');
-            $maps_api = apply_filters( 'rem_maps_api', 'AIzaSyBbpbij9IIXGftKhFLMHOuTpAbFoTU_8ZQ');
+            $maps_api = apply_filters( 'rem_maps_api', '');
             $drag_icon = apply_filters( 'rem_maps_drag_icon', REM_URL.'/assets/images/pin-drag.png' );
             if (rem_get_option('use_map_from', 'leaflet') == 'leaflet') {
                 wp_enqueue_style( 'rem-leaflet-css', REM_URL . '/assets/front/leaflet/leaflet.css');
@@ -89,7 +98,12 @@ class RemGuestUserAddon {
         }
 
         wp_enqueue_script( 'rem-create-pro', REM_URL . '/assets/front/js/create-property.js', array('jquery', 'jquery-ui-sortable'));
-        wp_enqueue_script( 'guest-user-crate-pro', REM_GU_URL . '/js/scripts.js', array('jquery'));
+        wp_enqueue_script( 'guest-user-crate-pro', REM_GU_URL . '/js/scripts.js', array('jquery'), filemtime( REM_GU_PATH . '/js/scripts.js' ) );
+        wp_localize_script( 'guest-user-crate-pro', 'rem_guest_vars', array(
+            'nonce'         => wp_create_nonce( self::NONCE_ACTION ),
+            'wait_message'  => __( 'Please wait...', 'real-estate-manager' ),
+            'error_message' => __( 'Something went wrong. Please try again.', 'real-estate-manager' ),
+        ) );
 
         if (isset($localize_vars)) {
             wp_localize_script( 'rem-create-pro', 'rem_property_vars', $localize_vars );
@@ -101,6 +115,7 @@ class RemGuestUserAddon {
             );                
             wp_localize_script( 'rem-create-pro', 'rem_property_vars', $localize_vars );
         }
+        $this->rendering = true;
         ob_start();
             $property_individual_cbs = $rem_ob->get_all_property_features();
             $in_theme = get_stylesheet_directory().'/rem/shortcodes/create-property.php';
@@ -109,114 +124,333 @@ class RemGuestUserAddon {
             } else {
                 include REM_GU_PATH. '/shortcodes/create-property.php';
             }
+        $this->rendering = false;
         return ob_get_clean();
     }
 
-    function save_property_frontend(){
-        
-        if (isset($_REQUEST) && $_REQUEST != '') {
-
-            // if editing existing property and user is the agent of that property
-                // New property is submitted
-            if(rem_get_option('property_submission_mode') == 'approve'){
-                $property_id = $this->insert_property_in_db('', $_REQUEST, 'pending');
-                do_action( 'rem_new_property_submitted', $property_id );
-            } else {
-                $property_id = $this->insert_property_in_db($_REQUEST['property_id'], $_REQUEST, 'publish');
-            }
-
-            echo apply_filters( 'rem_redirect_after_property_submit', get_permalink( $property_id ), $_REQUEST );
+    /**
+     * Fields printed just before the submit button of the guest form.
+     */
+    function render_form_extras(){
+        if ( ! $this->rendering ) {
+            return;
         }
-        die();
+
+        // The map script writes the pin position into these inputs. Guests do not get the
+        // Latitude and Longitude fields by default, so without them the pin was never saved.
+        global $rem_ob;
+        foreach ( $rem_ob->single_property_fields() as $field ) {
+            if ( isset( $field['key'] ) && $this->is_map_field( $field['key'] ) && ! rem_is_field_accessible( $field ) ) {
+                echo '<input type="hidden" id="' . esc_attr( $field['key'] ) . '" name="' . esc_attr( $field['key'] ) . '" value="">';
+            }
+        }
+
+        if ( is_user_logged_in() ) {
+            return;
+        }
+
+        // Honeypot: people do not see this field, bots fill it in.
+        ?>
+        <div style="position:absolute;left:-9999px;" aria-hidden="true">
+            <label>Website <input type="text" name="<?php echo esc_attr( self::HONEYPOT ); ?>" value="" tabindex="-1" autocomplete="off"></label>
+        </div>
+        <?php if ( $this->is_captcha_enabled() ) { ?>
+            <script src="https://www.google.com/recaptcha/api.js"></script>
+            <div class="g-recaptcha" data-sitekey="<?php echo esc_attr( rem_get_option( 'captcha_site_key', '6LcDhUQUAAAAAFAsfyTUPCwDIyXIUqvJiVjim2E9' ) ); ?>"></div>
+            <br>
+        <?php }
     }
-    function insert_property_in_db($property_id = '', $data = array(),  $status = 'draft'){
-        $user = get_user_by( 'email', $data['rem_user_email'] );
 
-        // if user already hase account get the user id form there
-        // if not create new user
-        if ($user) {
-            $user_id = $user->ID;
+    /**
+     * Add a checkbox to Settings > reCAPTCHA V2.
+     */
+    function add_captcha_setting( $panels ){
+        if ( ! is_array( $panels ) || ! function_exists( 'rem_verify_recaptcha' ) ) {
+            return $panels;
+        }
+        foreach ( $panels as $index => $panel ) {
+            if ( isset( $panel['panel_name'], $panel['fields'] ) && $panel['panel_name'] == 'recaptcha' ) {
+                $panels[ $index ]['fields'][] = array(
+                    'type'  => 'checkbox',
+                    'name'  => 'captcha_on_guest_submission',
+                    'title' => __( 'Guest Submission', 'real-estate-manager' ),
+                    'help'  => __( 'Check to enable captcha on the guest submission form.', 'real-estate-manager' ),
+                );
+            }
+        }
+        return $panels;
+    }
+
+    private function is_captcha_enabled(){
+        return function_exists( 'rem_verify_recaptcha' ) && rem_get_option( 'captcha_on_guest_submission' ) === 'on';
+    }
+
+    private function is_map_field( $key ){
+        return in_array( $key, array( 'property_latitude', 'property_longitude' ), true );
+    }
+
+    function save_property_frontend(){
+
+        // Send a fresh nonce with the error, so a cached page, or a visitor who logged in
+        // from another tab, can send the form again. Other sites cannot read this response.
+        if ( ! check_ajax_referer( self::NONCE_ACTION, 'rem_guest_nonce', false ) ) {
+            wp_send_json( array(
+                'status'  => 'expired',
+                'nonce'   => wp_create_nonce( self::NONCE_ACTION ),
+                'message' => esc_html__( 'Something went wrong. Please try again.', 'real-estate-manager' ),
+            ) );
+        }
+
+        $thanks = esc_html__( 'Thank you. Your property was sent and will appear on the site once it is approved.', 'real-estate-manager' );
+
+        // Bots get a normal looking answer, but nothing is saved.
+        if ( ! is_user_logged_in() && ! empty( $_POST[ self::HONEYPOT ] ) ) {
+            wp_send_json( array( 'status' => 'success', 'redirect' => '', 'message' => $thanks ) );
+        }
+
+        $title = isset( $_POST['title'] ) && is_string( $_POST['title'] ) ? trim( wp_strip_all_tags( wp_unslash( $_POST['title'] ) ) ) : '';
+        if ( $title === '' ) {
+            $this->send_error( esc_html__( 'Please provide a property title.', 'real-estate-manager' ) );
+        }
+
+        if ( is_user_logged_in() ) {
+            $user_id = get_current_user_id();
         } else {
-            global $rem_emails_manager;
-            $password = $this->generatePassword(6,8);
-            $user_id = wp_create_user( $data['rem_user_email'],$password, $data['rem_user_email'] );
-            $site_title = get_bloginfo( 'name' );
-            $subject = __( 'Register on ', 'rem-ss' ). $site_title;
-            $message = (rem_get_option('gu_register_email_msg') != '') ? rem_get_option('gu_register_email_msg') : 'User Name: %user_name% Password : %password%' ;
-            $message = str_replace("%user_name%", $data['rem_user_email'], $message);
-            $message = str_replace("%password%", $password, $message);
-            $rem_emails_manager->send_email($data['rem_user_email'], $subject, $message);
+            $user_id = $this->get_guest_user_id();
         }
-        if ($user_id) {
-        
-            $property_data = array(
-              'post_title'    => wp_strip_all_tags( $data['title'] ),
-              'post_content'  => html_entity_decode($data['content']),
-              'post_type'   => 'rem_property',
-              'post_author' => $user_id,
-              'post_status'   => apply_filters( 'rem_property_publish_status', $status, $property_id ),
-            );
-            
-            $property_id = wp_insert_post( $property_data );
 
-            foreach ($data as $key => $meta) {
-                if ($key != 'title' || $key != 'content' || $key != 'rem_property_data' || $key != 'tags') {
-                    update_post_meta( $property_id, 'rem_'.$key, $meta );
-                }
+        $status = ( rem_get_option('property_submission_mode') == 'approve' ) ? 'pending' : 'publish';
 
-                if ($key == 'tags') {
-                    wp_set_post_terms( $property_id, $meta, 'rem_property_tag' );
-                }
-            }
-            
-            if (isset($_FILES) && is_array($_FILES)) {
-                foreach ($_FILES as $file_key => $media_values) {
-                    $property_media = array();
-                        $files = $media_values;  
-                        foreach ($files['name'] as $key => $value) {            
-                            if ($files['name'][$key]) { 
-                                $file = array( 
-                                    'name' => $files['name'][$key],
-                                    'type' => $files['type'][$key], 
-                                    'tmp_name' => $files['tmp_name'][$key], 
-                                    'error' => $files['error'][$key],
-                                    'size' => $files['size'][$key]
-                                ); 
-                                $_FILES = array ($file_key => $file);
-                                foreach ($_FILES as $file => $array) {
-                                    $newupload = $this->my_handle_attachment($file,$property_id);
-                                    if ($newupload) {
-                                        
-                                        $property_media[] = $newupload;
-                                    }
-                                }
-                            } 
-                        }
-                    if (!empty($property_media)) {
-                        update_post_meta( $property_id, 'rem_'.$file_key, $property_media );
-                    }else {
-                        update_post_meta( $property_id, 'rem_'.$file_key, '' );
-                    }
-                }
-            }
-            if (!isset($data['property_detail_cbs'])) {
-                update_post_meta( $property_id, 'rem_property_detail_cbs', '' );
-            }
+        // The core plugin emails the administrator when the property becomes pending.
+        $property_id = $this->insert_property_in_db( $user_id, $_POST, $status );
+        if ( ! $property_id ) {
+            $this->send_error( esc_html__( 'Your property could not be saved. Please try again.', 'real-estate-manager' ) );
         }
+
+        // Visitors cannot open a pending property, so only send them there once it is live
+        // or when a redirect page is set in the settings.
+        $permalink = get_permalink( $property_id );
+        $redirect  = apply_filters( 'rem_redirect_after_property_submit', $permalink, $_REQUEST );
+        $is_live   = get_post_status( $property_id ) === 'publish';
+        if ( $redirect === $permalink && ! $is_live ) {
+            $redirect = '';
+        }
+
+        wp_send_json( array(
+            'status'   => 'success',
+            'redirect' => $redirect ? esc_url_raw( $redirect ) : '',
+            'message'  => $is_live ? esc_html__( 'Successful', 'real-estate-manager' ) : $thanks,
+        ) );
+    }
+
+    private function send_error( $message ){
+        wp_send_json( array( 'status' => 'error', 'message' => $message ) );
+    }
+
+    /**
+     * Run the guest checks and create an account for the email address.
+     *
+     * An address that already has an account must log in first. Otherwise anyone could
+     * add properties to somebody else's account just by typing their email address.
+     */
+    private function get_guest_user_id(){
+        $email = isset( $_POST['rem_user_email'] ) && is_string( $_POST['rem_user_email'] ) ? sanitize_email( wp_unslash( $_POST['rem_user_email'] ) ) : '';
+        if ( ! is_email( $email ) ) {
+            $this->send_error( esc_html__( 'Please provide a valid email address.', 'real-estate-manager' ) );
+        }
+
+        if ( $this->is_captcha_enabled() && ! rem_verify_recaptcha( true ) ) {
+            $this->send_error( esc_html__( 'Please check the captcha form.', 'real-estate-manager' ) );
+        }
+
+        if ( $this->is_rate_limited() ) {
+            $this->send_error( esc_html__( 'Too many attempts. Please try again later.', 'real-estate-manager' ) );
+        }
+
+        if ( email_exists( $email ) || username_exists( $email ) ) {
+            $this->send_error( sprintf(
+                /* translators: 1: opening link tag, 2: closing link tag */
+                esc_html__( 'This email address already has an account. Please %1$slog in%2$s in the new tab, then come back and send the form again. Your details stay on this page.', 'real-estate-manager' ),
+                '<a href="' . esc_url( apply_filters( 'rem_guest_submission_login_url', wp_login_url() ) ) . '" target="_blank" rel="noopener">',
+                '</a>'
+            ) );
+        }
+
+        $user_id = wp_create_user( $email, wp_generate_password( 24 ), $email );
+        if ( is_wp_error( $user_id ) ) {
+            $this->send_error( esc_html__( 'Your account could not be created. Please try again.', 'real-estate-manager' ) );
+        }
+
+        $this->send_welcome_email( $user_id, $email );
+
+        return $user_id;
+    }
+
+    /**
+     * Limit how many times one visitor can send the form in an hour.
+     */
+    private function is_rate_limited(){
+        $limit = (int) apply_filters( 'rem_guest_submission_rate_limit', 10 );
+        if ( $limit < 1 ) {
+            return false;
+        }
+        $ip    = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+        $key   = 'rem_gu_rate_' . md5( $ip );
+        $count = (int) get_transient( $key );
+        if ( $count >= $limit ) {
+            return true;
+        }
+        set_transient( $key, $count + 1, HOUR_IN_SECONDS );
+        return false;
+    }
+
+    /**
+     * Email a link to set a password. The password itself is never sent.
+     */
+    private function send_welcome_email( $user_id, $email ){
+        global $rem_emails_manager;
+
+        $user = get_userdata( $user_id );
+        $key  = get_password_reset_key( $user );
+        $url  = is_wp_error( $key )
+            ? wp_lostpassword_url()
+            : network_site_url( 'wp-login.php?action=rp&key=' . $key . '&login=' . rawurlencode( $user->user_login ), 'login' );
+        $link = '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Set your password', 'real-estate-manager' ) . '</a>';
+
+        $subject = __( 'Register on ', 'real-estate-manager' ) . get_bloginfo( 'name' );
+        $message = rem_get_option( 'gu_register_email_msg' );
+        if ( $message == '' ) {
+            $message = __( 'Username: %user_name% Set your password: %set_password_link%', 'real-estate-manager' );
+        }
+
+        // %password% is kept for messages saved before %set_password_link% existed.
+        $message = str_replace( '%user_name%', $email, $message );
+        $message = str_replace( array( '%set_password_link%', '%password%' ), $link, $message );
+
+        $rem_emails_manager->send_email( $email, $subject, $message );
+    }
+
+    function insert_property_in_db( $user_id, $data, $status = 'draft' ){
+        $property_id = wp_insert_post( array(
+            'post_title'   => wp_strip_all_tags( $data['title'] ),
+            'post_content' => isset( $data['content'] ) && is_string( $data['content'] ) ? $data['content'] : '',
+            'post_type'    => 'rem_property',
+            'post_author'  => $user_id,
+            'post_status'  => apply_filters( 'rem_property_publish_status', $status, $user_id, '' ),
+        ) );
+
+        if ( ! $property_id ) {
+            return 0;
+        }
+
+        $skip = $this->get_protected_keys();
+        foreach ( $data as $key => $meta ) {
+            if ( in_array( $key, $skip, true ) ) {
+                continue;
+            }
+            if ( $this->is_map_field( $key ) && ! is_numeric( $meta ) ) {
+                $meta = '';
+            }
+            update_post_meta( $property_id, 'rem_' . $key, $this->clean_value( $meta ) );
+        }
+
+        if ( isset( $data['tags'] ) && is_string( $data['tags'] ) ) {
+            wp_set_post_terms( $property_id, sanitize_text_field( wp_unslash( $data['tags'] ) ), 'rem_property_tag' );
+        }
+
+        if ( ! isset( $data['property_detail_cbs'] ) ) {
+            update_post_meta( $property_id, 'rem_property_detail_cbs', '' );
+        }
+
+        $this->save_uploads( $property_id );
+
         return $property_id;
     }
 
-    function my_handle_attachment($file_handler,$post_id,$set_thu=false) {
-        // check to make sure its a successful upload
-        if ($_FILES[$file_handler]['error'] !== UPLOAD_ERR_OK) __return_false();
+    /**
+     * Request keys that must not be saved as property fields: form internals, and fields
+     * this visitor cannot see in the form, such as Featured Property.
+     */
+    private function get_protected_keys(){
+        global $rem_ob;
+        $keys = array(
+            'action', 'title', 'content', 'tags', 'category', 'property_id', 'rem_property_data',
+            'rem_user_email', 'rem_guest_nonce', self::HONEYPOT, 'g-recaptcha-response',
+            'property_images', 'file_attachments', 'attachemnts',
+        );
+        foreach ( $rem_ob->single_property_fields() as $field ) {
+            if ( ! isset( $field['key'] ) ) {
+                continue;
+            }
+            $is_upload = isset( $field['type'] ) && $field['type'] == 'upload';
+            if ( $is_upload || ( ! $this->is_map_field( $field['key'] ) && ! rem_is_field_accessible( $field ) ) ) {
+                $keys[] = $field['key'];
+            }
+        }
+        return $keys;
+    }
 
-        require_once(ABSPATH . "wp-admin" . '/includes/image.php');
-        require_once(ABSPATH . "wp-admin" . '/includes/file.php');
-        require_once(ABSPATH . "wp-admin" . '/includes/media.php');
+    /**
+     * Remove unsafe HTML. Values without tags are left as they are, so select options
+     * such as "Bed & Breakfast" still match in the search.
+     */
+    private function clean_value( $value ){
+        if ( is_array( $value ) ) {
+            return array_map( array( $this, 'clean_value' ), $value );
+        }
+        return strpos( (string) $value, '<' ) === false ? $value : wp_slash( wp_kses_post( wp_unslash( $value ) ) );
+    }
 
-        $attach_id = media_handle_upload( $file_handler, $post_id );
-        
-        return $attach_id;
+    /**
+     * Save the uploaded gallery images and attachments.
+     */
+    private function save_uploads( $property_id ){
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+
+        global $rem_ob;
+        $limits = array(
+            'property_images' => (int) rem_get_option( 'gallery_images_limit', 5 ),
+            'attachemnts'     => 1,
+        );
+        foreach ( $rem_ob->single_property_fields() as $field ) {
+            if ( isset( $field['key'], $field['type'] ) && $field['type'] == 'upload' && rem_is_field_accessible( $field ) ) {
+                $limits[ $field['key'] ] = ! empty( $field['max_files'] ) ? (int) $field['max_files'] : 4;
+            }
+        }
+
+        $uploads = $_FILES;
+        foreach ( $limits as $file_key => $limit ) {
+            if ( ! isset( $uploads[ $file_key ]['name'] ) || ! is_array( $uploads[ $file_key ]['name'] ) ) {
+                continue;
+            }
+            $media = array();
+            foreach ( $uploads[ $file_key ]['name'] as $index => $name ) {
+                if ( count( $media ) >= $limit ) {
+                    break;
+                }
+                if ( ! $name || $uploads[ $file_key ]['error'][ $index ] !== UPLOAD_ERR_OK ) {
+                    continue;
+                }
+                if ( $file_key == 'property_images' && ! wp_getimagesize( $uploads[ $file_key ]['tmp_name'][ $index ] ) ) {
+                    continue;
+                }
+                $_FILES = array( $file_key => array(
+                    'name'     => $name,
+                    'type'     => $uploads[ $file_key ]['type'][ $index ],
+                    'tmp_name' => $uploads[ $file_key ]['tmp_name'][ $index ],
+                    'error'    => $uploads[ $file_key ]['error'][ $index ],
+                    'size'     => $uploads[ $file_key ]['size'][ $index ],
+                ) );
+                $attachment_id = media_handle_upload( $file_key, $property_id );
+                if ( ! is_wp_error( $attachment_id ) ) {
+                    $media[] = $attachment_id;
+                }
+            }
+            update_post_meta( $property_id, 'rem_' . $file_key, ! empty( $media ) ? $media : '' );
+        }
+        $_FILES = $uploads;
     }
 
     function render_property_field($field, $value = ''){
@@ -390,43 +624,6 @@ class RemGuestUserAddon {
             } ?>
         </div>
         <?php
-    }
-
-    function generatePassword($length, $strength) {
-        $vowels = 'aeuy';
-        $consonants = 'bdghjmnpqrstvz';
-        if ($strength & 1) 
-        {
-            $consonants .= 'BDGHJLMNPQRSTVWXZ';
-        }
-        if ($strength & 2) 
-        {
-            $vowels .= "AEUY";
-        }
-        if ($strength & 4) 
-        {
-            $consonants .= '23456789';
-        }
-        if ($strength & 8) 
-        {
-            $consonants .= '@#$%';
-        }
-        $password = '';
-        $alt = time() % 2;
-        for ($i = 0; $i < $length; $i++) 
-        {
-            if ($alt == 1) 
-            {
-                $password .= $consonants[(rand() % strlen($consonants))];
-                $alt = 0;
-            } 
-            else 
-            {
-                $password .= $vowels[(rand() % strlen($vowels))];
-                $alt = 1;
-            }
-        }
-        return $password;
     }
 }
 if( class_exists('RemGuestUserAddon')){

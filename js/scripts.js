@@ -110,28 +110,67 @@ jQuery(document).ready(function($) {
     
     jQuery('#create-property-guest-user').submit(function(event){
         event.preventDefault();
-        $('.creating-prop').show();
-        
+        var $form = $(this);
+        var $notice = $form.find('.creating-prop');
+        var $button = $form.find('#form-submit');
+        var content;
+
+        function showNotice(type, message) {
+            $notice.removeClass('alert-info alert-success alert-danger').addClass('alert-' + type).show();
+            $notice.find('.msg').html(message);
+        }
+
+        function showError(message) {
+            showNotice('danger', message || rem_guest_vars.error_message);
+            $button.prop('disabled', false);
+            // A captcha answer works only once
+            if (window.grecaptcha && $form.find('.g-recaptcha').length) {
+                window.grecaptcha.reset();
+            }
+        }
+
         if (jQuery("#wp-rem-content-wrap").hasClass("tmce-active")){
             content = tinyMCE.get('rem-content').getContent();
         }else{
             content = $('#rem-content').val();
-        }        
-        var ajaxurl = $(this).data('ajaxurl');
+        }
+
         var fd = new FormData(this);
-        fd.append("content", content);
-        fd.append("action", 'rem_guest_create_pro_ajax');
-        $.ajax({
-          url: ajaxurl,
-          data: fd,
-          processData: false,
-          contentType: false,
-          type: 'POST',
-          success: function(resp){
-            $('.creating-prop').removeClass('alert-info').addClass('alert-success');
-            $('.creating-prop .msg').html(rem_property_vars.success_message);
-            window.location = resp;
-          }
-        });
-    }); 
+        fd.set("content", content);
+        fd.set("action", 'rem_guest_create_pro_ajax');
+
+        function send(isRetry) {
+            fd.set("rem_guest_nonce", rem_guest_vars.nonce);
+            $.ajax({
+                url: $form.data('ajaxurl'),
+                data: fd,
+                processData: false,
+                contentType: false,
+                dataType: 'json',
+                type: 'POST',
+                success: function(resp){
+                    if (resp && resp.status === 'expired' && !isRetry) {
+                        rem_guest_vars.nonce = resp.nonce;
+                        send(true);
+                        return;
+                    }
+                    if (!resp || resp.status !== 'success') {
+                        showError(resp && resp.message);
+                        return;
+                    }
+                    showNotice('success', resp.message);
+                    if (resp.redirect) {
+                        window.location = resp.redirect;
+                    }
+                },
+                error: function(){
+                    showError();
+                }
+            });
+        }
+
+        $button.prop('disabled', true);
+        showNotice('info', rem_guest_vars.wait_message);
+        send(false);
+    });
 });

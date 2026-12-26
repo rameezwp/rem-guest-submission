@@ -129,6 +129,7 @@
 
 						<div id="position"><i class="fa fa-map-marker-alt"></i> <?php _e( 'Drag the pin to the location on the map', 'real-estate-manager' ); ?></div>
 					</div>
+					<?php if ( ! is_user_logged_in() ) { ?>
 					<div class="section-title line-style">
 						<h3 class="title"><?php _e("User Info", 'real-estate-manager') ?></h3>
 					</div>
@@ -140,6 +141,7 @@
 							<input id="rem_user_email" class="form-control"  type="email" name="rem_user_email" required>
 						</div>
 					</div>
+					<?php } ?>
 					<?php do_action( 'rem_create_property_before_submit' ); ?>
 					
 					<input class="btn btn-default" id="form-submit" type="submit" value="<?php _e( 'Create Property', 'real-estate-manager' ); ?>">
